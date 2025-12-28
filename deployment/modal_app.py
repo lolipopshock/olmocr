@@ -149,6 +149,7 @@ def convert():
     This wraps the vLLM server with the olmOCR pipeline.
     """
     import asyncio
+    import json
     import os
     import tempfile
     from typing import Optional
