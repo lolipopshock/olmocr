@@ -155,17 +155,23 @@ def convert():
     from urllib.parse import urlparse
 
     from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, StreamingResponse
     from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+    from pypdf import PdfReader
 
     from olmocr.api import (
         APIArgs,
         ServerConfig,
         download_from_url,
         get_filename_from_url,
+        process_page_simple,
+        process_page_streaming,
         process_pdf_file,
     )
     from olmocr.image_utils import convert_image_to_pdf_bytes, is_jpeg, is_png
+    from olmocr.pipeline import PageResult, build_dolma_document
+    from olmocr.prompts import PageResponse
+    from olmocr.train.dataloader import FrontMatterParser
     from olmocr.version import VERSION
 
     # Get the vLLM server URL from Modal
@@ -182,6 +188,7 @@ def convert():
         guided_decoding=False,
         target_longest_image_dim=1288,
         max_page_retries=8,
+        parallel_batch_size=4,
     )
 
     api = FastAPI(
@@ -299,5 +306,182 @@ def convert():
         finally:
             if temp_path and os.path.exists(temp_path):
                 os.unlink(temp_path)
+
+    @api.post("/convert/stream")
+    async def convert_pdf_stream(
+        file: Optional[UploadFile] = File(None),
+        url: Optional[str] = Query(None, description="URL to download PDF from"),
+        parallel_batch_size: Optional[int] = Query(None, description="Number of pages per batch for parallel processing"),
+        token: HTTPAuthorizationCredentials = Depends(verify_token),
+    ):
+        """
+        Stream-convert a PDF file to structured text using olmOCR.
+
+        Returns Server-Sent Events (SSE) with real-time progress:
+        - First page: Token-by-token streaming
+        - Remaining pages: Batch-based streaming
+
+        Event types:
+        - start: Processing started
+        - page_start: First page processing started
+        - page_content: First page content chunk
+        - page_end: First page completed
+        - batch_start: Batch processing started
+        - page_complete: Batch page completed
+        - batch_complete: Batch completed
+        - dolma_document: Complete Dolma-format JSON document
+        - complete: All processing complete
+        - error: Error occurred
+        """
+        effective_batch_size = parallel_batch_size or config.parallel_batch_size
+
+        # Determine input source
+        has_file = file is not None and file.filename
+        has_url = url is not None
+        if not has_file and not has_url:
+            raise HTTPException(status_code=400, detail="Must provide either 'file' or 'url'")
+        if has_file and has_url:
+            raise HTTPException(status_code=400, detail="Provide only one of 'file' or 'url'")
+
+        async def event_generator():
+            temp_path = None
+            try:
+                # Prepare file
+                if has_file:
+                    source_name = file.filename
+                    suffix = os.path.splitext(source_name)[1].lower() or ".pdf"
+                    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                        content = await file.read()
+                        tf.write(content)
+                        tf.flush()
+                        temp_path = tf.name
+                else:
+                    source_name = get_filename_from_url(url)
+                    suffix = os.path.splitext(source_name)[1].lower() or ".pdf"
+                    content = await download_from_url(url)
+                    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                        content_bytes = content
+                        tf.write(content_bytes)
+                        tf.flush()
+                        temp_path = tf.name
+
+                if is_png(temp_path) or is_jpeg(temp_path):
+                    pdf_bytes = convert_image_to_pdf_bytes(temp_path)
+                    with open(temp_path, "wb") as f:
+                        f.write(pdf_bytes)
+
+                # Get page count
+                reader = PdfReader(temp_path)
+                num_pages = reader.get_num_pages()
+
+                if num_pages == 0:
+                    yield f"event: error\ndata: {json.dumps({'error': 'PDF has no pages'})}\n\n"
+                    return
+
+                args = APIArgs(
+                    server=config.server,
+                    model=config.model,
+                    api_key=config.api_key,
+                    guided_decoding=config.guided_decoding,
+                    target_longest_image_dim=config.target_longest_image_dim,
+                    max_page_retries=config.max_page_retries,
+                )
+
+                # Send start event
+                yield f"event: start\ndata: {json.dumps({'total_pages': num_pages, 'source': source_name})}\n\n"
+
+                # Optimization: Start processing first batch in background while streaming page 1
+                first_batch_task = None
+                if num_pages > 1:
+                    # Start first batch processing immediately as a background task
+                    first_batch_pages = list(range(2, min(2 + effective_batch_size, num_pages + 1)))
+                    # Create tasks and use ensure_future to start them immediately
+                    tasks = [asyncio.ensure_future(process_page_simple(args, temp_path, page_num)) for page_num in first_batch_pages]
+                    first_batch_task = asyncio.gather(*tasks)
+
+                # Collect all page results for final Dolma document
+                all_page_results = []
+
+                # Phase 1: Stream first page token-by-token (while batch 1 processes in background)
+                yield f"event: page_start\ndata: {json.dumps({'page': 1})}\n\n"
+
+                first_page_content = ""
+                async for chunk in process_page_streaming(args, temp_path, 1):
+                    first_page_content += chunk
+                    yield f"event: page_content\ndata: {json.dumps({'page': 1, 'content': chunk})}\n\n"
+
+                yield f"event: page_end\ndata: {json.dumps({'page': 1})}\n\n"
+
+                # Create PageResult for first page (need to parse the streamed content)
+                parser = FrontMatterParser(front_matter_class=PageResponse)
+                front_matter, text = parser._extract_front_matter_and_text(first_page_content)
+                first_page_response = parser._parse_front_matter(front_matter, text)
+                first_page_result = PageResult(
+                    temp_path,
+                    1,
+                    first_page_response,
+                    input_tokens=0,  # Not tracked in streaming mode
+                    output_tokens=0,
+                    is_fallback=False,
+                )
+                all_page_results.append(first_page_result)
+
+                # Phase 2: Process remaining pages in batches
+                if num_pages > 1:
+                    remaining_pages = list(range(2, num_pages + 1))
+
+                    # Split into batches
+                    for batch_idx, batch_start in enumerate(range(0, len(remaining_pages), effective_batch_size)):
+                        batch_pages = remaining_pages[batch_start : batch_start + effective_batch_size]
+
+                        yield f"event: batch_start\ndata: {json.dumps({'pages': batch_pages})}\n\n"
+
+                        # For first batch, use the already-running task
+                        if batch_idx == 0 and first_batch_task:
+                            page_results = await first_batch_task
+                        else:
+                            # Process subsequent batches normally
+                            tasks = [process_page_simple(args, temp_path, page_num) for page_num in batch_pages]
+                            page_results = await asyncio.gather(*tasks)
+
+                        # Send each completed page and collect results
+                        for page_result in page_results:
+                            all_page_results.append(page_result)
+                            content_text = page_result.response.natural_text or ""
+                            yield f"event: page_complete\ndata: {json.dumps({'page': page_result.page_num, 'content': content_text})}\n\n"
+
+                        yield f"event: batch_complete\ndata: {json.dumps({'pages': batch_pages})}\n\n"
+
+                # Build final Dolma document
+                dolma_doc = build_dolma_document(temp_path, all_page_results)
+                if dolma_doc:
+                    dolma_doc["metadata"]["Source-File"] = source_name
+
+                # Send Dolma document event
+                yield f"event: dolma_document\ndata: {json.dumps(dolma_doc)}\n\n"
+
+                # Send completion event
+                yield f"event: complete\ndata: {json.dumps({'message': 'Processing complete', 'total_pages': num_pages})}\n\n"
+
+            except Exception as e:
+                import logging
+                import traceback
+
+                logging.exception(f"Error in streaming conversion: {e}")
+                traceback.print_exc()
+                yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+            },
+        )
 
     return api
