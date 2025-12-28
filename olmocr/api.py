@@ -509,6 +509,7 @@ async def convert_pdf_stream(
     - batch_start: Batch processing started
     - page_complete: Batch page completed
     - batch_complete: Batch completed
+    - dolma_document: Complete Dolma-format JSON document
     - complete: All processing complete
     - error: Error occurred
     """
@@ -583,6 +584,9 @@ async def convert_pdf_stream(
                 tasks = [asyncio.ensure_future(process_page_simple(args, temp_path, page_num)) for page_num in first_batch_pages]
                 first_batch_task = asyncio.gather(*tasks)
 
+            # Collect all page results for final Dolma document
+            all_page_results = []
+
             # Phase 1: Stream first page token-by-token (while batch 1 processes in background)
             yield f"event: page_start\ndata: {json.dumps({'page': 1})}\n\n"
 
@@ -592,6 +596,20 @@ async def convert_pdf_stream(
                 yield f"event: page_content\ndata: {json.dumps({'page': 1, 'content': chunk})}\n\n"
 
             yield f"event: page_end\ndata: {json.dumps({'page': 1})}\n\n"
+
+            # Create PageResult for first page (need to parse the streamed content)
+            parser = FrontMatterParser(front_matter_class=PageResponse)
+            front_matter, text = parser._extract_front_matter_and_text(first_page_content)
+            first_page_response = parser._parse_front_matter(front_matter, text)
+            first_page_result = PageResult(
+                temp_path,
+                1,
+                first_page_response,
+                input_tokens=0,  # Not tracked in streaming mode
+                output_tokens=0,
+                is_fallback=False,
+            )
+            all_page_results.append(first_page_result)
 
             # Phase 2: Process remaining pages in batches
             if num_pages > 1:
@@ -611,12 +629,21 @@ async def convert_pdf_stream(
                         tasks = [process_page_simple(args, temp_path, page_num) for page_num in batch_pages]
                         page_results = await asyncio.gather(*tasks)
 
-                    # Send each completed page
+                    # Send each completed page and collect results
                     for page_result in page_results:
+                        all_page_results.append(page_result)
                         content = page_result.response.natural_text or ""
                         yield f"event: page_complete\ndata: {json.dumps({'page': page_result.page_num, 'content': content})}\n\n"
 
                     yield f"event: batch_complete\ndata: {json.dumps({'pages': batch_pages})}\n\n"
+
+            # Build final Dolma document
+            dolma_doc = build_dolma_document(temp_path, all_page_results)
+            if dolma_doc:
+                dolma_doc["metadata"]["Source-File"] = source_name
+
+            # Send Dolma document event
+            yield f"event: dolma_document\ndata: {json.dumps(dolma_doc)}\n\n"
 
             # Send completion event
             yield f"event: complete\ndata: {json.dumps({'message': 'Processing complete', 'total_pages': num_pages})}\n\n"
